@@ -1,0 +1,30 @@
+{
+  "video_extensions": [
+    ".mp4",
+    ".mkv",
+    ".avi",
+    ".ts",
+    ".mov",
+    ".flv",
+    ".wmv",
+    ".m4v"
+  ],
+  "quality_presets": {
+    "balanced": {
+      "preset": "p4",
+      "cq": "28"
+    },
+    "high": {
+      "preset": "p7",
+      "cq": "20"
+    },
+    "fast": {
+      "preset": "p2",
+      "cq": "30"
+    }
+  },
+  "default_directory": "/path/to/your/videos",
+  "default_workers": 3,
+  "max_processed_files": 100,
+  "min_file_size_mb": 2000
+}

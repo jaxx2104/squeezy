@@ -13,3 +13,7 @@ compressed/
 compressed_test/
 *.mp4
 *.log
+
+# Local configuration and state
+config.json
+history.json

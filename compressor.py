@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -11,13 +12,61 @@ from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskPr
 
 console = Console()
 
-VIDEO_EXTENSIONS = {'.mp4', '.mkv', '.avi', '.ts', '.mov', '.flv', '.wmv', '.m4v'}
 
-QUALITY_PRESETS = {
-    'balanced': {'preset': 'p4', 'cq': '28'},
-    'high': {'preset': 'p7', 'cq': '20'},
-    'fast': {'preset': 'p2', 'cq': '30'}
-}
+def load_config():
+    config_path = Path(__file__).parent / 'config.json'
+    defaults = {
+        "video_extensions": ['.mp4', '.mkv', '.avi', '.ts', '.mov', '.flv', '.wmv', '.m4v'],
+        "quality_presets": {
+            'balanced': {'preset': 'p4', 'cq': '28'},
+            'high': {'preset': 'p7', 'cq': '20'},
+            'fast': {'preset': 'p2', 'cq': '30'}
+        },
+        "default_directory": '/mnt/d/Test/JAV/Sorted',
+        "default_workers": 3,
+        "max_processed_files": 0,
+        "min_file_size_mb": 0
+    }
+    
+    if config_path.exists():
+        try:
+            with open(config_path, 'r') as f:
+                config = json.load(f)
+                # Merge with defaults to ensure all keys exist
+                for key, value in defaults.items():
+                    if key not in config:
+                        config[key] = value
+                return config
+        except Exception as e:
+            console.print(f"[yellow]Warning: Could not load config.json ({e}). Using defaults.[/yellow]")
+            return defaults
+    else:
+        return defaults
+
+CONFIG = load_config()
+VIDEO_EXTENSIONS = set(CONFIG['video_extensions'])
+QUALITY_PRESETS = CONFIG['quality_presets']
+HISTORY_FILE = Path(__file__).parent / 'history.json'
+
+def load_history():
+    if HISTORY_FILE.exists():
+        try:
+            with open(HISTORY_FILE, 'r') as f:
+                data = json.load(f)
+                # Migrate old format (dict) to new format (list)
+                if isinstance(data, dict):
+                    return list(data.keys())
+                return data
+        except Exception:
+            return []
+    return []
+
+def save_history(history):
+    try:
+        with open(HISTORY_FILE, 'w') as f:
+            json.dump(history, f, indent=2)
+    except Exception as e:
+        console.print(f"[yellow]Warning: Could not save history ({e})[/yellow]")
 
 def format_size(size_bytes):
     for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
@@ -70,6 +119,9 @@ def compress_video(input_path, output_path, quality_settings, progress, dry_run=
         console.print(f"[yellow]Dry run:[/yellow] {' '.join(cmd)}")
         return True
 
+    # Create output directory only when actually compressing (not during dry-run)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
     task_id = progress.add_task(f"[cyan]Compressing {input_path.name}...", total=100, start=False)
     
     # Get duration for progress calculation
@@ -117,18 +169,38 @@ def compress_video(input_path, output_path, quality_settings, progress, dry_run=
     except subprocess.CalledProcessError as e:
         progress.update(task_id, visible=False)
         console.print(f"[red]Error compressing {input_path.name}:[/red] {e.stderr if e.stderr else 'Unknown error'}")
+        # Clean up empty output directory if created
+        _cleanup_empty_parent_dirs(output_path)
         return False
     except Exception as e:
         progress.update(task_id, visible=False)
         console.print(f"[red]Error processing {input_path.name}:[/red] {str(e)}")
+        # Clean up empty output directory if created
+        _cleanup_empty_parent_dirs(output_path)
         return False
+
+
+def _cleanup_empty_parent_dirs(output_path):
+    """Remove empty parent directories up to the compressed folder."""
+    try:
+        parent = output_path.parent
+        while parent.exists() and parent.name != 'compressed':
+            if not any(parent.iterdir()):
+                parent.rmdir()
+                parent = parent.parent
+            else:
+                break
+    except Exception:
+        pass  # Ignore cleanup errors
 
 def main():
     parser = argparse.ArgumentParser(description="Compress videos using NVENC")
-    parser.add_argument('directory', nargs='?', default='/mnt/d/Test/JAV/Sorted', help="Directory to scan for videos")
+    parser.add_argument('directory', nargs='?', default=CONFIG['default_directory'], help=f"Directory to scan for videos (default: {CONFIG['default_directory']})")
     parser.add_argument('--output', '-o', help="Output directory (default: create 'compressed' folder inside source)")
     parser.add_argument('--quality', choices=['balanced', 'high', 'fast'], default='balanced', help="Compression quality (default: balanced)")
-    parser.add_argument('--workers', type=int, default=3, help="Number of parallel workers (default: 3)")
+    parser.add_argument('--workers', type=int, default=CONFIG['default_workers'], help=f"Number of parallel workers (default: {CONFIG['default_workers']})")
+    parser.add_argument('--limit', type=int, default=CONFIG.get('max_processed_files', 0), help="Maximum number of files to process (0 for no limit)")
+    parser.add_argument('--min-size', type=float, default=CONFIG.get('min_file_size_mb', 0), help="Minimum file size in MB to process (0 for no limit)")
     parser.add_argument('--dry-run', action='store_true', help="Show commands without executing")
     
     args = parser.parse_args()
@@ -138,13 +210,65 @@ def main():
         console.print(f"[red]Error:[/red] Directory '{source_dir}' does not exist.")
         sys.exit(1)
 
-    videos = get_video_files(source_dir)
+    videos = sorted(get_video_files(source_dir))
     if not videos:
         console.print(f"[yellow]No video files found in {source_dir}[/yellow]")
         sys.exit(0)
 
     console.print(f"[green]Found {len(videos)} video files in {source_dir}[/green]")
+
+    # Apply limit if set
+    # Load history first to filter out already processed files
+    history = load_history()
+    
+    videos_to_process = []
+    skipped_count = 0
+    too_small_count = 0
+    min_size_bytes = args.min_size * 1024 * 1024  # Convert MB to bytes
+
+    for video in videos:
+        video_path = str(video.resolve())
+
+        # Check file size (skip if below minimum)
+        if min_size_bytes > 0 and video.stat().st_size < min_size_bytes:
+            too_small_count += 1
+            continue
+
+        # Check if output exists (fast check)
+        # Calculate relative path to maintain structure
+        relative_path = video.relative_to(source_dir)
+        if args.output:
+            output_base_check = Path(args.output)
+        else:
+            output_base_check = source_dir / 'compressed'
+        output_path_check = output_base_check / relative_path
+
+        if output_path_check.exists():
+             skipped_count += 1
+             continue
+
+        # Check if already processed
+        if video_path in history:
+            skipped_count += 1
+            continue
+
+        videos_to_process.append(video)
+        
+        # If we have enough files to process, stop collecting
+        if args.limit > 0 and len(videos_to_process) >= args.limit:
+            break
+            
+    if too_small_count > 0:
+        console.print(f"[yellow]Skipped {too_small_count} files (below {args.min_size:.0f} MB minimum size)[/yellow]")
+    if skipped_count > 0:
+        console.print(f"[yellow]Skipped {skipped_count} files (already processed or output exists)[/yellow]")
+
+    if not videos_to_process:
+        console.print(f"[green]All files processed! (or limit reached with no new files)[/green]")
+        sys.exit(0)
+
     console.print(f"[cyan]Quality mode: {args.quality} (preset: {QUALITY_PRESETS[args.quality]['preset']}, cq: {QUALITY_PRESETS[args.quality]['cq']})[/cyan]")
+    console.print(f"[cyan]Processing {len(videos_to_process)} files...[/cyan]")
 
     # Determine output directory
     if args.output:
@@ -163,25 +287,17 @@ def main():
         TimeRemainingColumn(),
         console=console
     ) as progress:
-        overall_task = progress.add_task("[cyan]Overall Progress", total=len(videos))
+        overall_task = progress.add_task("[cyan]Overall Progress", total=len(videos_to_process))
         
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
             future_to_video = {}
             
-            for video in videos:
+            for video in videos_to_process:
                 # Calculate relative path to maintain structure
                 relative_path = video.relative_to(source_dir)
                 output_path = output_base / relative_path
-                
-                # Ensure output directory exists
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-                
-                if output_path.exists() and not args.dry_run:
-                        console.print(f"[yellow]Skipping {video.name} (Output exists)[/yellow]")
-                        progress.advance(overall_task)
-                        continue
 
-                # Submit task
+                # Submit task (directory creation is handled inside compress_video)
                 future = executor.submit(compress_video, video, output_path, QUALITY_PRESETS[args.quality], progress, dry_run=args.dry_run)
                 future_to_video[future] = (video, output_path)
 
@@ -200,6 +316,10 @@ def main():
                             new_str = format_size(new_size)
                             
                             console.print(f"[green]Compressed {video.name}: {original_str} -> {new_str} ({savings:.1f}% saved)[/green]")
+
+                            # Update history
+                            history.append(str(video.resolve()))
+                            save_history(history)
                 except Exception as e:
                     console.print(f"[red]Error processing {video.name}: {e}[/red]")
                 
